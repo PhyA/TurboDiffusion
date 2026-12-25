@@ -22,6 +22,9 @@ from turbodiffusion.h3.offload import BlockOffloader, build_preload_map
 from turbodiffusion.h3.parallel import get_parallel_state, init_parallel
 from turbodiffusion.h3.utils import barrier, collect_gpu_info
 
+_DTK_INT8 = "sparge_attn_dtk_int8"
+_SPARGE_BACKENDS = ("sparge_attn", _DTK_INT8)
+
 
 class H3DiTProcessor:
     def __init__(self, cfg: dict):
@@ -40,9 +43,17 @@ class H3DiTProcessor:
         self.use_async_comm = bool(dit_cfg.get("use_async_comm", True))
         self.attn_backend = dit_cfg.get("attn_backend", "sparge_attn")
         self.sparge_attn_topk = float(dit_cfg.get("sparge_attn_topk", 0.5))
-        # "auto" → text+audio prefix as dense sinks (H3 pack is [text|audio|video|pad])
-        self.sparge_attn_pre_sink = dit_cfg.get("sparge_attn_pre_sink_length", "auto")
-        self.sparge_attn_post_sink = int(dit_cfg.get("sparge_attn_post_sink_length", 0))
+        # Only the public backend can preserve a dense conditioning prefix.
+        is_dtk = self.attn_backend == _DTK_INT8
+        pre = dit_cfg.get("sparge_attn_pre_sink_length", 0 if is_dtk else "auto")
+        post = dit_cfg.get("sparge_attn_post_sink_length", 0)
+        if is_dtk:
+            if not 0 < self.sparge_attn_topk <= 1:
+                raise ValueError("dit.sparge_attn_topk must be in (0, 1]")
+            if pre not in (0, "0") or post not in (0, "0"):
+                raise ValueError("DTK INT8 requires explicit zero sinks or omitted sink settings")
+        self.sparge_attn_pre_sink = pre
+        self.sparge_attn_post_sink = int(post)
         self.use_offload = bool(dit_cfg.get("use_offload", True))
         self.offload_interlace = int(dit_cfg.get("offload_interlace", 0))
         # Bake AdaLN modulations from the sigma schedule, then drop the weights.
@@ -75,7 +86,7 @@ class H3DiTProcessor:
         if state.rank == 0:
             print(f"[dit] gpu={gpu} weights={'W8A8' if self.turbo_int8_path else 'BF16'}")
             extra = ""
-            if self.attn_backend == "sparge_attn":
+            if self.attn_backend in _SPARGE_BACKENDS:
                 extra = (
                     f" sparge_topk={self.sparge_attn_topk} "
                     f"pre_sink={self.sparge_attn_pre_sink} post_sink={self.sparge_attn_post_sink}"
@@ -187,7 +198,7 @@ class H3DiTProcessor:
             self.model.to(self.device)
 
         # SpargeAttn defaults (pre_sink refined per-sample when set to "auto")
-        if self.attn_backend == "sparge_attn":
+        if self.attn_backend in _SPARGE_BACKENDS:
             pre = 0 if self.sparge_attn_pre_sink == "auto" else int(self.sparge_attn_pre_sink)
             self.model.configure_sparge(
                 topk=self.sparge_attn_topk,
@@ -284,7 +295,7 @@ class H3DiTProcessor:
 
     def _apply_sparge_sinks(self, packed: PackedBatch) -> None:
         """Dense-attend conditioning tokens (text/audio, + keyframe for I2VA)."""
-        if self.model is None or self.attn_backend != "sparge_attn":
+        if self.model is None or self.attn_backend not in _SPARGE_BACKENDS:
             return
         if self.sparge_attn_pre_sink == "auto":
             # Dense-attend everything before target video rows.

@@ -6,7 +6,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 import triton
 import triton.language as tl
-from turbo_diffusion_ops import quant_cuda, gemm_cuda
+
+if torch.version.hip:
+    from .bw1000 import quant_cuda, gemm_cuda
+else:
+    from turbo_diffusion_ops import quant_cuda, gemm_cuda
 
 
 def int8_quant(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:

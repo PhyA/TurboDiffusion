@@ -79,19 +79,23 @@ def effective_config(args: argparse.Namespace) -> dict:
         path = Path(value).expanduser()
         return str((path if path.is_absolute() else relative_to / path).resolve())
 
-    cfg["model_root"] = absolute(
-        args.model_root or cfg["model_root"], Path.cwd() if args.model_root else base
-    )
     dit = cfg.setdefault("dit", {})
     vae = cfg.setdefault("vae", {})
-    for section, key, override in (
-        (dit, "model_path", args.dit_model_path),
-        (dit, "turbo_int8_path", args.w8a8_path),
-        (dit, "adaln_bake_path", args.adaln_path),
-    ):
-        section[key] = absolute(
-            override or section[key], Path.cwd() if override else base
-        )
+    paths = (
+        (cfg, "model_root", args.model_root, "--model-root"),
+        (dit, "model_path", args.dit_model_path, "--dit-model-path"),
+        (dit, "turbo_int8_path", args.w8a8_path, "--w8a8-path"),
+        (dit, "adaln_bake_path", args.adaln_path, "--adaln-path"),
+    )
+    missing = [
+        flag for section, key, override, flag in paths
+        if override is None and not section.get(key)
+    ]
+    if missing:
+        raise ValueError(f"Missing model paths for {config_path}. Supply {', '.join(missing)}")
+    for section, key, override, _ in paths:
+        section[key] = absolute(override, Path.cwd()) if override is not None else absolute(section[key])
+
     if dit.get("int8_path") or vae.get("int8_path") or cfg.get("beacon_params") or vae.get("beacon_params"):
         raise ValueError("H3 uses native TurboDiffusion W8A8; legacy quantization configs are unsupported")
     vae["video_decoder_precision"] = args.vae_precision or vae.get("video_decoder_precision", "w8a8")

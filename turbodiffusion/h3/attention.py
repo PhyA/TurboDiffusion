@@ -35,6 +35,28 @@ def attention_fn(
     """Accept [batch, sequence, heads, dim] and preserve that layout."""
     if q.ndim != 4:
         raise ValueError(f"expected [B,S,H,D], got {tuple(q.shape)}")
+
+    # DTK Top-K consumes NHD directly. It cannot apply the public backend's dense sinks.
+    if backend == "sparge_attn_dtk_int8":
+        if not torch.version.hip or not q.is_cuda:
+            raise RuntimeError("sparge_attn_dtk_int8 requires a HIP device")
+        if sparge_attn_pre_sink_length or sparge_attn_post_sink_length:
+            raise ValueError("DTK Top-K requires zero prefix and suffix sink lengths")
+        topk = float(sparge_attn_topk)
+        if not 0 < topk <= 1:
+            raise ValueError("sparge_attn_topk must be in (0, 1]")
+        if q.size(1) >= 128:
+            from spas_sage_attn import spas_sage2_attn_meansim_topk_cuda
+
+            return spas_sage2_attn_meansim_topk_cuda(
+                q.contiguous(), k.contiguous(), v.contiguous(),
+                topk=topk, scale=scale, tensor_layout="NHD",
+                precision="int8", output_dtype=q.dtype,
+                attention_sink=False, pvthreshd=50,
+            ).contiguous()
+        # The DTK kernel requires at least 128 query tokens.
+        backend = "sdpa"
+
     q, k, v = (x.transpose(1, 2).contiguous() for x in (q, k, v))
     if backend == "sparge_attn":
         topk = float(sparge_attn_topk)
