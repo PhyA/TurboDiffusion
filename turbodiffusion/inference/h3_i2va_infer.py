@@ -37,6 +37,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--dit-model-path", type=Path, help="full BF16 DMD transformer checkpoint directory")
     ap.add_argument("--w8a8-path", type=Path, help="exported H3 TurboDiffusion INT8 safetensors")
     ap.add_argument("--adaln-path", type=Path, help="matching i2va / 5-point AdaLN bake")
+    ap.add_argument("--channel-mlp-path", type=Path, help="channel-wise W8A8 MLP checkpoint")
+    ap.add_argument("--channel-qo-path", type=Path, help="channel-wise W8A8 QKV and output checkpoint")
     ap.add_argument("--vae-precision", choices=("w8a8", "bf16"),
                     help="video decoder block precision (default: native W8A8)")
     ap.add_argument("--trust-model-code", action="store_true",
@@ -87,6 +89,16 @@ def effective_config(args: argparse.Namespace) -> dict:
         (dit, "turbo_int8_path", args.w8a8_path, "--w8a8-path"),
         (dit, "adaln_bake_path", args.adaln_path, "--adaln-path"),
     )
+    channel_paths = (
+        (dit, "channel_mlp_path", args.channel_mlp_path, "--channel-mlp-path"),
+        (dit, "channel_qo_path", args.channel_qo_path, "--channel-qo-path"),
+    )
+    if dit.get("channel_gemm") is not None:
+        if dit["channel_gemm"] not in ("lightop", "triton"):
+            raise ValueError("dit.channel_gemm must be lightop or triton")
+        paths += channel_paths
+    elif any(override is not None or dit.get(key) for _, key, override, _ in channel_paths):
+        raise ValueError("Set dit.channel_gemm when supplying channel checkpoints")
     missing = [
         flag for section, key, override, flag in paths
         if override is None and not section.get(key)
@@ -147,6 +159,11 @@ def validate_inputs(args: argparse.Namespace, cfg: dict) -> None:
     ):
         if not path.exists():
             raise FileNotFoundError(f"missing H3 model artifact: {path}")
+    if cfg["dit"].get("channel_gemm") is not None:
+        for key in ("channel_mlp_path", "channel_qo_path"):
+            path = Path(cfg["dit"][key])
+            if not path.is_file() or path.stat().st_size == 0:
+                raise ValueError(f"dit.{key} must be a nonempty checkpoint file: {path}")
     if args.nproc != 8 or args.encode_nproc != 4:
         raise ValueError("this profile is validated for 8 DiT/VAE ranks and 4 encode ranks")
     if args.skip_encode or args.prompt_embeds or args.visual_cond:

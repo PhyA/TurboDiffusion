@@ -36,6 +36,22 @@ class H3DiTProcessor:
         )
         if self.turbo_int8_path and not dit_cfg.get("adaln_bake_path"):
             raise ValueError("turbo W8A8 checkpoint requires dit.adaln_bake_path")
+        self.channel_gemm = dit_cfg.get("channel_gemm")
+        self.channel_mlp_path = dit_cfg.get("channel_mlp_path")
+        self.channel_qo_path = dit_cfg.get("channel_qo_path")
+        if self.channel_gemm is not None:
+            if self.channel_gemm not in ("lightop", "triton"):
+                raise ValueError("dit.channel_gemm must be lightop or triton")
+            if not torch.version.hip or self.turbo_int8_path is None:
+                raise ValueError("Channel W8A8 requires HIP and dit.turbo_int8_path")
+            if not self.channel_mlp_path or not self.channel_qo_path:
+                raise ValueError("Channel W8A8 requires dit.channel_mlp_path and dit.channel_qo_path")
+            for path in (self.channel_mlp_path, self.channel_qo_path):
+                if not Path(path).is_file():
+                    raise FileNotFoundError(f"Missing channel checkpoint: {path}")
+        elif self.channel_mlp_path or self.channel_qo_path:
+            raise ValueError("Set dit.channel_gemm when supplying channel checkpoints")
+
         self.ulysses_degree = int(dit_cfg.get("ulysses_degree", 8))
         # INT8 communication is lossy and enabled explicitly by the shipped profiles.
         self.use_quant_comm = bool(dit_cfg.get("use_quant_comm", False))
@@ -120,6 +136,16 @@ class H3DiTProcessor:
             load_fl2va_turbo_int8(self.model, self.turbo_int8_path, rank=state.rank)
             if state.rank == 0:
                 print(f"[dit] turbo W8A8 main-block Linears={wrapped}", flush=True)
+            if self.channel_gemm is not None:
+                from turbodiffusion.h3.dit.channel_weights import install_channel_int8
+
+                # Validate against the CPU block weights before device placement.
+                count = install_channel_int8(
+                    self.model, self.channel_mlp_path, self.channel_qo_path,
+                    backend=self.channel_gemm,
+                )
+                if state.rank == 0:
+                    print(f"[dit] channel W8A8 backend={self.channel_gemm} projections={count}", flush=True)
             if state.world_size > 1:
                 barrier()
         else:

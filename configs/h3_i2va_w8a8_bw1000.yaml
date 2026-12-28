@@ -13,6 +13,7 @@ dit:
   ulysses_degree: 8
   use_quant_comm: true
   use_async_comm: true
+  channel_gemm: lightop  # Requires --channel-mlp-path and --channel-qo-path.
   attn_backend: sparge_attn_dtk_int8
   sparge_attn_topk: 0.5
   sparge_attn_pre_sink_length: 0
